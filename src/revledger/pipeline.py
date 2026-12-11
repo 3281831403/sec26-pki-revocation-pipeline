@@ -7,11 +7,15 @@ run summary.
 The intake is fed one line at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when the collector replays a
 busy hour.
+
+Accounting has two meters: the caller supplied (or build-local) meter counts
+intake and index construction, while ``state["meter"]`` is a dedicated meter
+for query work so the counted query budgets are independent of build cost.
 """
 
 from __future__ import annotations
 
-from . import LIMIT_MAX, Meter
+from . import Meter
 from . import cache as cache_mod
 from . import index as index_mod
 from . import ingest as ingest_mod
@@ -23,18 +27,18 @@ DEFAULT_CAPACITY = 8
 
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
-    meter = meter if meter is not None else Meter()
-    records, reasons = ingest_mod.parse_lines(lines, meter=meter)
-    index_obj = index_mod.build(records, meter=meter)
+    build_meter = meter if meter is not None else Meter()
+    records, reasons = ingest_mod.parse_lines(lines, meter=build_meter)
+    index_obj = index_mod.build(records, meter=build_meter)
     return {
-        "capacity": capacity,
+        "capacity": int(capacity),
         "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": len(records),
+            "rejected": sum(reasons.values()),
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -43,9 +47,16 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 
 def search(state, spec):
-    """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
-    if not isinstance(spec, dict):
-        return {"ok": True, "hits": []}
+    """Answer one condition; ``{"ok": bool, "hits": [...]}``.
+
+    An invalid condition is refused with a non-empty ``reason`` and leaves the
+    state -- meter, cache, counters and rendered/serialised products -- exactly
+    as it was before the call.
+    """
+    ok, reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "reason": reason}
+
     hits = query_mod.run(
         state["index"], state["cache"], spec, meter=state["meter"]
     )
